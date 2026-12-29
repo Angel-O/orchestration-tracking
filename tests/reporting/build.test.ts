@@ -576,6 +576,95 @@ test("derives post-boundary investigator time from the parent phase at that time
   }
 });
 
+test("inherits the nearest parent slice and falls back through unclassified ancestry", () => {
+  const { directory, store } = fixture();
+  try {
+    store.recordTopology({ beadID: "ancestry", type: "feature", validatedAt: 1 });
+    store.recordSession({ sessionID: "root", observedAt: 1 });
+    store.recordSession({ sessionID: "middle", parentSessionID: "root", observedAt: 1 });
+    store.recordSession({ sessionID: "investigator", parentSessionID: "middle", observedAt: 1 });
+    for (const [sessionID, actionID, observedRole, startedAt, endedAt] of [
+      ["root", "far-worker", "worker", 10, 20],
+      ["root", "near-architect", "architect", 58, 70],
+      ["middle", "unknown-parent", "unknown", 59, 70],
+      ["investigator", "investigation", "investigator", 60, 80],
+    ] as const) {
+      store.recordAssociation({
+        receiptID: `${actionID}-association`,
+        sessionID,
+        beadID: "ancestry",
+        source: "selection",
+        observedAt: startedAt,
+      });
+      store.startAction({
+        sessionID,
+        actionID,
+        observedRole,
+        startedAt,
+        receiptID: `${actionID}-start`,
+      });
+      end(store, sessionID, actionID, endedAt, 1);
+    }
+
+    const report = generateReport(store, { bead: "ancestry" }, 100).report;
+    expect(report.actions?.find(({ actionID }) => actionID === "investigation")?.phase).toBe(
+      "scoping-decomposition",
+    );
+    expect(report.phaseTotals["scoping-decomposition"]).toEqual({ activeMs: 20, actionCount: 2 });
+    expect(report.phaseTotals.implementation).toEqual({ activeMs: 10, actionCount: 1 });
+    expect(report.warnings).toContain("unclassified activity is present");
+
+    const source = store.readReportSnapshot();
+    const sourceAction = (sessionID: string, actionID: string) =>
+      source.actions.find(
+        (action) => action.sessionID === sessionID && action.actionID === actionID,
+      )!;
+    const sourceSlice = (sessionID: string, actionID: string) =>
+      source.slices.find((slice) => slice.sessionID === sessionID && slice.actionID === actionID)!;
+    const collisionSnapshot: ReportSnapshot = {
+      ...source,
+      sessions: [
+        { ...source.sessions.find(({ sessionID }) => sessionID === "root")!, sessionID: "a" },
+        {
+          ...source.sessions.find(({ sessionID }) => sessionID === "middle")!,
+          sessionID: "a:b",
+          parentSessionID: null,
+        },
+        {
+          ...source.sessions.find(({ sessionID }) => sessionID === "investigator")!,
+          parentSessionID: "a",
+        },
+      ],
+      actions: [
+        {
+          ...sourceAction("root", "far-worker"),
+          sessionID: "a",
+          actionID: "b:c",
+          observedRole: "worker",
+        },
+        {
+          ...sourceAction("root", "near-architect"),
+          sessionID: "a:b",
+          actionID: "c",
+          observedRole: "architect",
+        },
+        sourceAction("investigator", "investigation"),
+      ],
+      slices: [
+        { ...sourceSlice("root", "far-worker"), sessionID: "a", actionID: "b:c" },
+        { ...sourceSlice("root", "near-architect"), sessionID: "a:b", actionID: "c" },
+        sourceSlice("investigator", "investigation"),
+      ],
+    };
+    const collisionReport = buildReportModels(collisionSnapshot, { bead: "ancestry" }, 100).report;
+    expect(
+      collisionReport.actions?.find(({ actionID }) => actionID === "investigation")?.phase,
+    ).toBe("implementation");
+  } finally {
+    disposeTrackerFixture({ directory, store });
+  }
+});
+
 test("builds the current document and one clipped multi-segment report-detail pass without writes", () => {
   const snapshot: ReportSnapshot = {
     sessions: [
