@@ -4,11 +4,11 @@ import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { REPORTING_POLICY_VERSION } from "../../src/reporting/models.js";
 
-test("package metadata identifies the 0.8.0 release", () => {
+test("package metadata identifies the 0.8.1 release", () => {
   const packageJSON = JSON.parse(
     readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../package.json"), "utf8"),
   ) as { version?: string };
 
-  expect(packageJSON.version).toBe("0.8.0");
+  expect(packageJSON.version).toBe("0.8.1");
   expect(REPORTING_POLICY_VERSION).toBe("session-attribution-v2");
 });

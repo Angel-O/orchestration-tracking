@@ -43,6 +43,16 @@ type Entry = {
   readonly phase: ReportPhase;
 };
 
+type ClassificationIndexes = {
+  readonly sessions: ReadonlyMap<string, SessionRecord>;
+  readonly actionsBySessionAndID: ReadonlyMap<string, ReadonlyMap<string, ActionRecord>>;
+  readonly firstActionBySession: ReadonlyMap<string, ActionRecord>;
+  readonly slicesBySessionAndBead: ReadonlyMap<
+    string,
+    ReadonlyMap<string, readonly ActivitySliceRecord[]>
+  >;
+};
+
 function isIdentifier(value: unknown): value is string {
   return (
     typeof value === "string" &&
@@ -103,9 +113,7 @@ function phaseFor(
   slice: ActivitySliceRecord,
   action: ActionRecord,
   bead: BeadRecord | undefined,
-  sessions: readonly SessionRecord[],
-  actions: readonly ActionRecord[],
-  slices: readonly ActivitySliceRecord[],
+  indexes: ClassificationIndexes,
   creationBoundaries: ReadonlyMap<string, number>,
   creationLineageSessions: ReadonlySet<string>,
   inherit = true,
@@ -118,12 +126,10 @@ function phaseFor(
     return { phase: "internal-gate", warning: false };
   if (action.observedRole === "unknown") return { phase: "unclassified", warning: true };
   if (action.observedRole === "reviewer") {
-    const current = sessions.find((session) => session.sessionID === action.sessionID);
-    const parent = current?.parentSessionID
-      ? sessions.find((session) => session.sessionID === current.parentSessionID)
+    const parentID = indexes.sessions.get(action.sessionID)?.parentSessionID;
+    const parentRole = parentID
+      ? indexes.firstActionBySession.get(parentID)?.observedRole
       : undefined;
-    const parentRole =
-      parent && actions.find((candidate) => candidate.sessionID === parent.sessionID)?.observedRole;
     if (parentRole === "architect") return { phase: "scoping-decomposition", warning: false };
   }
   const preCreation =
@@ -153,16 +159,13 @@ function phaseFor(
   const fixedPhase = fixed[action.observedRole];
   if (fixedPhase) return { phase: fixedPhase, warning: false };
   if (action.observedRole === "investigator" && inherit) {
-    const current = sessions.find((session) => session.sessionID === action.sessionID);
-    let parentID = current?.parentSessionID ?? null;
+    let parentID = indexes.sessions.get(action.sessionID)?.parentSessionID ?? null;
     while (parentID) {
-      const candidates = slices
-        .filter((candidate) => candidate.sessionID === parentID && candidate.beadID === bead.beadID)
+      const candidates = (indexes.slicesBySessionAndBead.get(parentID)?.get(bead.beadID) ?? [])
         .map((candidate) => {
-          const candidateAction = actions.find(
-            (item) =>
-              item.sessionID === candidate.sessionID && item.actionID === candidate.actionID,
-          );
+          const candidateAction = indexes.actionsBySessionAndID
+            .get(candidate.sessionID)
+            ?.get(candidate.actionID);
           return candidateAction ? { candidate, candidateAction } : undefined;
         })
         .filter(
@@ -184,17 +187,14 @@ function phaseFor(
           { ...parent.candidate, startedAt: slice.startedAt, endedAt: slice.endedAt },
           parent.candidateAction,
           bead,
-          sessions,
-          actions,
-          slices,
+          indexes,
           creationBoundaries,
           creationLineageSessions,
           false,
         );
         if (inherited.phase !== "unclassified") return inherited;
       }
-      parentID =
-        sessions.find((session) => session.sessionID === parentID)?.parentSessionID ?? null;
+      parentID = indexes.sessions.get(parentID)?.parentSessionID ?? null;
     }
   }
   return { phase: "unclassified", warning: true };
@@ -223,9 +223,7 @@ function toEntry(
   bead: BeadRecord | undefined,
   selector: NormalizedSelector,
   generatedAt: number,
-  sessions: readonly SessionRecord[],
-  actions: readonly ActionRecord[],
-  slices: readonly ActivitySliceRecord[],
+  indexes: ClassificationIndexes,
   creationBoundaries: ReadonlyMap<string, number>,
   creationLineageSessions: ReadonlySet<string>,
 ): Entry[] {
@@ -265,9 +263,7 @@ function toEntry(
       { ...slice, startedAt: segmentStart, endedAt: segmentEnd },
       action,
       bead,
-      sessions,
-      actions,
-      slices,
+      indexes,
       creationBoundaries,
       creationLineageSessions,
     ).phase,
@@ -685,6 +681,30 @@ export function buildReportModels(
     actions.map((action) => [`${action.sessionID}:${action.actionID}`, action]),
   );
   const sessionMap = new Map(sessions.map((session) => [session.sessionID, session]));
+  const actionsBySessionAndID = new Map<string, Map<string, ActionRecord>>();
+  const firstActionBySession = new Map<string, ActionRecord>();
+  for (const action of actions) {
+    const byActionID = actionsBySessionAndID.get(action.sessionID) ?? new Map();
+    if (!byActionID.has(action.actionID)) byActionID.set(action.actionID, action);
+    actionsBySessionAndID.set(action.sessionID, byActionID);
+    if (!firstActionBySession.has(action.sessionID))
+      firstActionBySession.set(action.sessionID, action);
+  }
+  const slicesBySessionAndBead = new Map<string, Map<string, ActivitySliceRecord[]>>();
+  for (const slice of slices) {
+    if (slice.beadID === null) continue;
+    const byBead = slicesBySessionAndBead.get(slice.sessionID) ?? new Map();
+    const group = byBead.get(slice.beadID) ?? [];
+    group.push(slice);
+    byBead.set(slice.beadID, group);
+    slicesBySessionAndBead.set(slice.sessionID, byBead);
+  }
+  const indexes: ClassificationIndexes = {
+    sessions: sessionMap,
+    actionsBySessionAndID,
+    firstActionBySession,
+    slicesBySessionAndBead,
+  };
   const creation = creationPolicy(snapshot.associations, beads);
   const selectedEntries = slices
     .filter((slice) => {
@@ -702,9 +722,7 @@ export function buildReportModels(
         slice.beadID === null ? undefined : beadMap.get(slice.beadID),
         selector,
         now,
-        sessions,
-        actions,
-        slices,
+        indexes,
         creation.boundaries,
         creation.lineageSessions,
       );
